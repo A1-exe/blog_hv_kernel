@@ -14,7 +14,6 @@ use core::panic::PanicInfo;
 use kernel::BOOT_INFO;
 
 use x86_64::VirtAddr;
-use x86_64::PhysAddr;
 
 use alloc::vec;
 use kernel::task::executor::Executor;
@@ -58,26 +57,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         println!("vec value: {}", n);
     }
 
-    println!("\n== CHECK + ENABLE VIRT ==");
-    // Check if AMD-V is enabled
-    if kernel::svm::svm_support() {
-        println!("SVM is supported!");
-        kernel::svm::enable_svm();
-        println!("SVM enabled.");
+    // == TRANSITION TO RUNNING GUEST VIA AMD-V ==
+    match kernel::svm::run_guest_demo(&mut frame_allocator, phys_mem_offset) {
+        Ok(_summary) => {
+            println!("Hypervisor guest demo finished successfully.");
+            sprintln!("Hypervisor guest demo finished successfully.");
+        }
+        Err(err) => {
+            println!("Hypervisor guest demo failed: {:?}", err);
+            sprintln!("Hypervisor guest demo failed: {:?}", err);
+        }
     }
-    println!("== COMPLETE ==\n");
-
-    // == TRANSITION TO RUNNING GUEST OS ==
-    // Allocate and setup SVM structures
-    println!("Creating hypervisor...");
-    // let mut hv = Hypervisor::new()
-
-    println!("Configuring VM...");
-    // let mut vm = hv.create_vm
-
-    println!("Setting up guest memory...");
-    println!("Loading guest image...");
-    println!("Launching guest...");
 
     let mut executor = Executor::new();
     executor.spawn(Task::new(example_task()));

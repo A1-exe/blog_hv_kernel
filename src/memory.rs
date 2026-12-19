@@ -69,8 +69,12 @@ impl BootInfoFrameAllocator {
         // get usable regions from memory map
         let regions = self.memory_map.iter();
         let usable_regions = regions.filter(|r| r.kind == MemoryRegionKind::Usable);
-        // map each region to its address range
-        let addr_ranges = usable_regions.map(|r| r.start..r.end);
+        // align each region inward to full 4 KiB frames and skip physical frame 0
+        let addr_ranges = usable_regions.filter_map(|r| {
+            let start = ((r.start + 4095) & !4095).max(4096);
+            let end = r.end & !4095;
+            if start < end { Some(start..end) } else { None }
+        });
         // transform to an iterator of frame start addresses
         let frame_addresses = addr_ranges.flat_map(|r| r.step_by(4096));
         // create `PhysFrame` types from the start addresses
