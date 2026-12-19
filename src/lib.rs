@@ -6,6 +6,8 @@
 #![feature(abi_x86_interrupt)]
 #![allow(static_mut_refs)]
 
+pub mod acpi;
+pub mod fuzz_os;
 pub mod gdt;
 pub mod interrupts;
 pub mod memory;
@@ -51,12 +53,20 @@ pub fn test_panic_handler(info: &PanicInfo) -> ! {
     hlt_loop();
 }
 
-// Global general init procedure
+// Global general init procedure (legacy host-owned PIC/timer/keyboard demo)
 pub fn init() {
     gdt::init();
     interrupts::init_idt();
     unsafe { interrupts::PICS.lock().initialize() };
     x86_64::instructions::interrupts::enable(); // tell CPU to listen for interrupts
+}
+
+/// Minimal hypervisor host initialization that sets up host GDT and IDT
+/// without touching the 8259 PIC, PIT timer, or PS/2 keyboard so a transparent
+/// pass-through guest OS retains full hardware ownership.
+pub fn init_hypervisor_only() {
+    gdt::init();
+    interrupts::init_idt();
 }
 
 // Halt the CPU until the next interrupt arrives.

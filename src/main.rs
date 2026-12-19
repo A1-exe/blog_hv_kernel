@@ -22,7 +22,7 @@ use kernel::task::Task;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
-    config.kernel_stack_size = 90 * 1024;
+    config.kernel_stack_size = 512 * 1024;
     config.mappings.physical_memory = Some(Mapping::FixedAddress(0x180_0000_0000));
     config
 };
@@ -30,26 +30,65 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-    sprintln!("!!!!!!!!! KERNEL STARTED !!!!!!!!");
-    unsafe { BOOT_INFO = Some(boot_info) };
-    sprintln!("Memory starts at: {:#x?}", unsafe { BOOT_INFO.as_deref_mut().unwrap() }.memory_regions.as_ref());
-
     use kernel::allocator;
     use kernel::memory::{self, BootInfoFrameAllocator};
 
-    kernel::init();
+    let is_fuzz_mode = kernel::fuzz_os::has_static_snapshot(boot_info);
+    unsafe { BOOT_INFO = Some(boot_info) };
+
+    if is_fuzz_mode {
+        // Architecture B: dedicated bare-metal static-snapshot fuzzing OS.
+        // Skip legacy 8259 PIC/PIT/PS2 setup so zero external host IRQs fire.
+        kernel::init_hypervisor_only();
+    } else {
+        sprintln!("!!!!!!!!! KERNEL STARTED !!!!!!!!");
+        sprintln!(
+            "Memory starts at: {:#x?}",
+            unsafe { BOOT_INFO.as_deref_mut().unwrap() }
+                .memory_regions
+                .as_ref()
+        );
+        kernel::init();
+    }
 
     let boot_info = unsafe { BOOT_INFO.as_deref_mut().unwrap() };
-    let phys_mem_offset = VirtAddr::new(*boot_info.physical_memory_offset.as_ref().expect("physical_memory_offset not provided"));
-    println!("Physical memory offset: {:#x}", phys_mem_offset);
-    println!("Kernel address: {:#x}", boot_info.kernel_addr);
-    println!("Kernel end address: {:#x}", boot_info.kernel_addr + boot_info.kernel_len);
-    println!("Kernel image offset: {:#x}", boot_info.kernel_image_offset);
+    let phys_mem_offset = VirtAddr::new(
+        *boot_info
+            .physical_memory_offset
+            .as_ref()
+            .expect("physical_memory_offset not provided"),
+    );
 
     let mut mapper = unsafe { memory::init(phys_mem_offset) };
     let mut frame_allocator = unsafe { BootInfoFrameAllocator::init(&boot_info.memory_regions) };
 
+    // Reserve one <1 MiB frame before heap init for bare-metal AP SIPI bring-up.
+    let tramp_pa = if is_fuzz_mode {
+        frame_allocator
+            .allocate_frame_below(0x0009_F000)
+            .map(|f| f.start_address())
+    } else {
+        None
+    };
+
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+
+    if is_fuzz_mode {
+        kernel::fuzz_os::run_bare_metal_fuzzer(
+            boot_info,
+            &mut frame_allocator,
+            phys_mem_offset,
+            tramp_pa,
+        );
+    }
+
+    println!("Physical memory offset: {:#x}", phys_mem_offset);
+    println!("Kernel address: {:#x}", boot_info.kernel_addr);
+    println!(
+        "Kernel end address: {:#x}",
+        boot_info.kernel_addr + boot_info.kernel_len
+    );
+    println!("Kernel image offset: {:#x}", boot_info.kernel_image_offset);
 
     let v = vec![1, 2, 3];
     println!("vec at {:p}", v.as_ptr());
@@ -66,6 +105,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(err) => {
             println!("Hypervisor guest demo failed: {:?}", err);
             sprintln!("Hypervisor guest demo failed: {:?}", err);
+        }
+    }
+
+    match kernel::svm::run_snapshot_fuzz_demo(&mut frame_allocator, phys_mem_offset) {
+        Ok(_stats) => {
+            println!("Hypervisor snapshot fuzzing demo finished successfully.");
+            sprintln!("Hypervisor snapshot fuzzing demo finished successfully.");
+        }
+        Err(err) => {
+            println!("Hypervisor snapshot fuzzing demo failed: {:?}", err);
+            sprintln!("Hypervisor snapshot fuzzing demo failed: {:?}", err);
         }
     }
 
