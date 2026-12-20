@@ -41,17 +41,21 @@ unsafe impl FrameAllocator<Size4KiB> for EmptyFrameAllocator {
 /// Capacity of the reclaimed 4 KiB frame free stack inside `BootInfoFrameAllocator`.
 const FREE_STACK_CAPACITY: usize = 2048;
 
-/// Free-capable physical frame allocator backed by the bootloader's usable
-/// memory map plus a fixed-capacity LIFO free stack for returned frames.
+/// Free extents the allocator tracks. Firmware maps usually need far fewer.
+const MAX_EXTENTS: usize = 256;
+
+/// Single-frame allocations leave RAM below this address alone while any other
+/// RAM remains, because AP startup code must live there.
+const LOW_RESERVE: u64 = 0x10_0000;
+
+/// Physical frame allocator over the bootloader's usable memory map.
 ///
-/// Advances an O(1) region cursor across `MemoryRegionKind::Usable` regions,
-/// supports single-frame reclamation (`deallocate_frame`), and supports
-/// physically contiguous multi-frame allocations (`allocate_contiguous_frames`)
-/// needed for AMD-V `MSRPM`, `IOPM`, and scratch frame pools.
+/// Keeps every free extent, so a large contiguous request never discards the
+/// smaller extents it skips. A LIFO stack holds single frames that callers return.
 pub struct BootInfoFrameAllocator {
-    memory_map: &'static MemoryRegions,
-    region_idx: usize,
-    cursor_addr: u64,
+    /// Free `[start, end)` ranges in ascending order. Empty ranges stay in place.
+    extents: [(u64, u64); MAX_EXTENTS],
+    extent_count: usize,
     free_stack: [u64; FREE_STACK_CAPACITY],
     free_len: usize,
     allocated_frames: usize,
@@ -66,33 +70,59 @@ impl BootInfoFrameAllocator {
     /// `memory_map` are genuinely unused physical RAM.
     pub unsafe fn init(memory_map: &'static MemoryRegions) -> Self {
         let mut alloc = Self {
-            memory_map,
-            region_idx: 0,
-            cursor_addr: 0,
+            extents: [(0, 0); MAX_EXTENTS],
+            extent_count: 0,
             free_stack: [0; FREE_STACK_CAPACITY],
             free_len: 0,
             allocated_frames: 0,
             reclaimed_frames: 0,
         };
-        alloc.advance_to_next_usable_region();
+        for r in memory_map.iter() {
+            if r.kind == MemoryRegionKind::Usable {
+                // Never hand out frame 0.
+                alloc.add_extent(((r.start + 4095) & !4095).max(4096), r.end & !4095);
+            }
+        }
         alloc
     }
 
-    fn advance_to_next_usable_region(&mut self) {
-        let regions = self.memory_map.as_ref();
-        while self.region_idx < regions.len() {
-            let r = &regions[self.region_idx];
-            if r.kind == MemoryRegionKind::Usable {
-                let start = ((r.start + 4095) & !4095).max(4096);
-                let end = r.end & !4095;
-                if start < end {
-                    self.cursor_addr = start;
-                    return;
-                }
-            }
-            self.region_idx += 1;
+    fn add_extent(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
         }
-        self.cursor_addr = 0;
+        if let Some(last) = self.extents[..self.extent_count].last_mut() {
+            if last.1 == start {
+                last.1 = end;
+                return;
+            }
+        }
+        if self.extent_count < MAX_EXTENTS {
+            self.extents[self.extent_count] = (start, end);
+            self.extent_count += 1;
+            return;
+        }
+        // The table is full: give up the smallest extent, not the newest.
+        if let Some(smallest) = self.extents.iter_mut().min_by_key(|e| e.1 - e.0) {
+            if smallest.1 - smallest.0 < end - start {
+                *smallest = (start, end);
+            }
+        }
+    }
+
+    /// Take `bytes` from the first extent that fits between `min` and `max`.
+    fn take(&mut self, bytes: u64, min: u64, max: u64) -> Option<PhysFrame<Size4KiB>> {
+        for extent in &mut self.extents[..self.extent_count] {
+            let Some(end) = extent.0.checked_add(bytes) else {
+                continue;
+            };
+            if extent.0 >= min && end <= extent.1.min(max) {
+                let base = extent.0;
+                extent.0 = end;
+                self.allocated_frames += (bytes / 4096) as usize;
+                return Some(PhysFrame::containing_address(PhysAddr::new(base)));
+            }
+        }
+        None
     }
 
     /// Return a previously allocated 4 KiB frame for future reuse.
@@ -107,48 +137,17 @@ impl BootInfoFrameAllocator {
         }
     }
 
-    /// Allocate `count` physically contiguous 4 KiB frames directly from the
-    /// next usable memory region that has enough contiguous room.
+    /// Allocate `count` physically contiguous 4 KiB frames.
     pub fn allocate_contiguous_frames(&mut self, count: usize) -> Option<PhysFrame<Size4KiB>> {
-        if count == 0 {
-            return None;
-        }
-        if count == 1 {
-            return self.allocate_frame();
-        }
-
-        let needed_bytes = (count as u64).checked_mul(4096)?;
-        let regions = self.memory_map.as_ref();
-
-        while self.region_idx < regions.len() {
-            let r = &regions[self.region_idx];
-            let region_end = r.end & !4095;
-            if self.cursor_addr != 0 && self.cursor_addr.saturating_add(needed_bytes) <= region_end
-            {
-                let base = self.cursor_addr;
-                self.cursor_addr += needed_bytes;
-                self.allocated_frames += count;
-                if self.cursor_addr >= region_end {
-                    self.region_idx += 1;
-                    self.advance_to_next_usable_region();
-                }
-                return Some(PhysFrame::containing_address(PhysAddr::new(base)));
+        match count {
+            0 => None,
+            1 => self.allocate_frame(),
+            _ => {
+                let bytes = (count as u64).checked_mul(4096)?;
+                self.take(bytes, LOW_RESERVE, u64::MAX)
+                    .or_else(|| self.take(bytes, 0, u64::MAX))
             }
-
-            // Salvage any skipped tail frames into the free stack before moving on.
-            while self.cursor_addr != 0
-                && self.cursor_addr + 4096 <= region_end
-                && self.free_len < FREE_STACK_CAPACITY
-            {
-                self.free_stack[self.free_len] = self.cursor_addr;
-                self.free_len += 1;
-                self.cursor_addr += 4096;
-            }
-            self.region_idx += 1;
-            self.advance_to_next_usable_region();
         }
-
-        None
     }
 
     /// Return the total number of frames currently sitting in the reclaimed pool.
@@ -169,7 +168,6 @@ impl BootInfoFrameAllocator {
     /// Allocate a single 4 KiB frame whose physical address is strictly below
     /// `max_addr` (useful for `<1 MiB` AP SIPI trampolines and `<4 GiB` `ap_boot_cr3`).
     pub fn allocate_frame_below(&mut self, max_addr: u64) -> Option<PhysFrame<Size4KiB>> {
-        // Check reclaimed free stack first.
         for i in (0..self.free_len).rev() {
             let pa = self.free_stack[i];
             if pa > 0 && pa + 4096 <= max_addr {
@@ -179,11 +177,7 @@ impl BootInfoFrameAllocator {
                 return Some(PhysFrame::containing_address(PhysAddr::new(pa)));
             }
         }
-        // Otherwise allocate from the main cursor if it is still below `max_addr`.
-        if self.cursor_addr != 0 && self.cursor_addr + 4096 <= max_addr {
-            return self.allocate_frame();
-        }
-        None
+        self.take(4096, 0, max_addr)
     }
 }
 
@@ -195,26 +189,8 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
             self.allocated_frames += 1;
             return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
         }
-
-        let regions = self.memory_map.as_ref();
-        while self.region_idx < regions.len() {
-            let r = &regions[self.region_idx];
-            let region_end = r.end & !4095;
-            if self.cursor_addr != 0 && self.cursor_addr + 4096 <= region_end {
-                let addr = self.cursor_addr;
-                self.cursor_addr += 4096;
-                self.allocated_frames += 1;
-                if self.cursor_addr >= region_end {
-                    self.region_idx += 1;
-                    self.advance_to_next_usable_region();
-                }
-                return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
-            }
-            self.region_idx += 1;
-            self.advance_to_next_usable_region();
-        }
-
-        None
+        self.take(4096, LOW_RESERVE, u64::MAX)
+            .or_else(|| self.take(4096, 0, u64::MAX))
     }
 }
 

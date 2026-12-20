@@ -7,6 +7,7 @@
 #![allow(static_mut_refs)]
 
 pub mod acpi;
+pub mod e1000e;
 pub mod fuzz_os;
 pub mod gdt;
 pub mod interrupts;
